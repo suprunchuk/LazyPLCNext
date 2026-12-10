@@ -279,6 +279,7 @@ const (
 	StateConfig AppState = iota
 	StateList
 	StateLaunching
+	StateKillConfirm
 	StateSuccess
 	StateError
 	StateUpdateFound
@@ -321,6 +322,12 @@ type model struct {
 	// launch steps
 	launchStep int
 
+	// kill-confirm dialog for running IDEs of other versions: the launch
+	// goroutine asks through it and blocks until the user answers y/n.
+	launchConfirm   chan bool
+	confirmVersions []string
+	cancelled       bool
+
 	// Spring animation for dialog reveal (0 = hidden, 1 = fully shown).
 	spring    harmonica.Spring
 	animPos   float64
@@ -345,12 +352,13 @@ func initialModel(directProj *ProjectInfo) model {
 	pr.Width = 40
 
 	m := model{
-		state:      StateConfig,
-		textInput:  ti,
-		spinner:    sp,
-		updateProg: pr,
-		events:     make(chan tea.Msg, 32),
-		spring:     harmonica.NewSpring(harmonica.FPS(animFPS), animFrequency, animDamping),
+		state:         StateConfig,
+		textInput:     ti,
+		spinner:       sp,
+		updateProg:    pr,
+		events:        make(chan tea.Msg, 32),
+		launchConfirm: make(chan bool, 1),
+		spring:        harmonica.NewSpring(harmonica.FPS(animFPS), animFrequency, animDamping),
 	}
 
 	if directProj != nil {
@@ -440,6 +448,12 @@ type scanDoneMsg struct {
 
 type launchStepMsg struct{ step int }
 
+// launchConfirmMsg asks the UI to show the kill-confirm dialog for the given
+// running IDE versions; the y/n answer travels back over model.launchConfirm.
+type launchConfirmMsg struct {
+	versions []string
+}
+
 type updateProgressMsg struct {
 	downloaded int64
 	total      int64
@@ -474,14 +488,20 @@ func runUpdate(events chan<- tea.Msg, url string) {
 	events <- updateDoneMsg{err: err}
 }
 
-func runLaunch(events chan<- tea.Msg, proj ProjectInfo) {
+func runLaunch(events chan<- tea.Msg, proj ProjectInfo, confirm chan<- bool) {
 	notify := func(step int) {
 		select {
 		case events <- launchStepMsg{step: step}:
 		default:
 		}
 	}
-	events <- launchProject(proj, notify)
+	// ask blocks the launch goroutine until the user answers the
+	// kill-confirm dialog for conflicting IDE versions.
+	ask := func(versions []string) bool {
+		events <- launchConfirmMsg{versions: versions}
+		return <-confirm
+	}
+	events <- launchProject(proj, notify, ask)
 }
 
 func checkUpdateCmd() tea.Cmd {
@@ -507,7 +527,7 @@ func (m model) Init() tea.Cmd {
 	}
 	switch {
 	case m.directMode:
-		go runLaunch(m.events, m.selectedPrj)
+		go runLaunch(m.events, m.selectedPrj, m.launchConfirm)
 	case m.config.WorkDir != "":
 		go runScan(m.events, m.scanID, m.config.WorkDir)
 	}
@@ -557,7 +577,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.updateURL = msg.url
 			m.updateAvail = true
 			// Only interrupt with the update prompt when not busy.
-			if m.state != StateLaunching && m.state != StateUpdating &&
+			// StateKillConfirm is excluded too: replacing the dialog would
+			// leave the launch goroutine blocked on the confirm channel.
+			if m.state != StateLaunching && m.state != StateKillConfirm && m.state != StateUpdating &&
 				m.state != StateUpdateFound && m.state != StateConfig && !m.scanning {
 				// Don't interrupt while the user is typing a filter.
 				if m.state != StateList || m.list.FilterState() != list.Filtering {
@@ -595,13 +617,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.launchStep = msg.step
 		return m, listenEvents(m.events)
 
+	case launchConfirmMsg:
+		m.confirmVersions = msg.versions
+		m.state = StateKillConfirm
+		return m, listenEvents(m.events)
+
 	case launchResultMsg:
 		if msg.err != nil {
 			m.err = msg.err
+			m.cancelled = false
 			m.state = StateError
 		} else {
 			m.logMsg = msg.message
-			m.launchStep = len(launchSteps)
+			m.cancelled = msg.cancelled
+			if !msg.cancelled {
+				m.launchStep = len(launchSteps)
+			}
 			m.state = StateSuccess
 		}
 		return m, tea.Batch(m.startAnimation(), listenEvents(m.events))
@@ -712,7 +743,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.selectedPrj = i
 						m.state = StateLaunching
 						m.launchStep = 0
-						go runLaunch(m.events, i)
+						m.cancelled = false
+						go runLaunch(m.events, i, m.launchConfirm)
 						return m, tea.Batch(m.startAnimation(), m.spinner.Tick)
 					}
 				}
@@ -728,6 +760,26 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, listCmd
 
 	case StateLaunching:
+		var spinCmd tea.Cmd
+		m.spinner, spinCmd = m.spinner.Update(msg)
+		return m, spinCmd
+
+	case StateKillConfirm:
+		if key, ok := msg.(tea.KeyMsg); ok {
+			switch key.String() {
+			case "y", "Y", "enter":
+				m.launchConfirm <- true
+				m.confirmVersions = nil
+				m.state = StateLaunching
+				return m, nil
+			case "n", "N", "esc":
+				m.launchConfirm <- false
+				m.confirmVersions = nil
+				m.state = StateLaunching
+				return m, nil
+			}
+		}
+		// Keep the spinner chain alive while the dialog is open.
 		var spinCmd tea.Cmd
 		m.spinner, spinCmd = m.spinner.Update(msg)
 		return m, spinCmd
@@ -896,6 +948,19 @@ func (m model) View() string {
 		box := boxStyle.Width(animWidth).Align(lipgloss.Center)
 		return centerContent(box.Render(ui))
 
+	case StateKillConfirm:
+		vers := strings.Join(m.confirmVersions, ", ")
+		ui := lipgloss.JoinVertical(lipgloss.Center,
+			titleStyle.Render(" CLOSE RUNNING IDE? "),
+			"",
+			midTextStyle.Render("PLCnext Engineer "+vers+" is already running"),
+			midTextStyle.Render("Close it and launch the project?"),
+			"",
+			keyChips([2]string{"y", "close & launch"}, [2]string{"n", "cancel"}),
+		)
+		box := boxStyle.Width(animWidth).Align(lipgloss.Center)
+		return centerContent(box.Render(ui))
+
 	case StateSuccess:
 		isUpdate := strings.Contains(m.logMsg, "Update successful")
 
@@ -906,7 +971,11 @@ func (m model) View() string {
 			help = keyChips([2]string{"enter", "back to list"})
 		}
 
-		lines := []string{gradientText("SUCCESS", "#25A065", "#EFB335"), ""}
+		title := gradientText("SUCCESS", "#25A065", "#EFB335")
+		if m.cancelled {
+			title = lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render("LAUNCH CANCELLED")
+		}
+		lines := []string{title, ""}
 		if m.selectedPrj.Name != "" {
 			lines = append(lines, midTextStyle.Bold(true).Render(m.selectedPrj.Name))
 		}

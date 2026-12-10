@@ -70,13 +70,16 @@ func GetRunningIDE(targetVer string) (string, int32, bool) {
 }
 
 type launchResultMsg struct {
-	message string
-	err     error
+	message   string
+	err       error
+	cancelled bool
 }
 
 // launchProject runs the whole launch sequence synchronously and reports each
-// completed phase through notify (index into launchSteps) as it starts.
-func launchProject(proj ProjectInfo, notify func(step int)) launchResultMsg {
+// completed phase through notify (index into launchSteps) as it starts. When a
+// conflicting IDE version is already running, ask decides whether to close it;
+// returning false cancels the launch without killing anything.
+func launchProject(proj ProjectInfo, notify func(step int), ask func(versions []string) bool) launchResultMsg {
 	WriteLog("---------------------------------------------------------------")
 	WriteLog("Starting launch sequence for: " + proj.Name)
 
@@ -119,6 +122,8 @@ func launchProject(proj ProjectInfo, notify func(step int)) launchResultMsg {
 	notify(1)
 
 	// Check ALL running processes to find conflicts
+	var conflicts []*process.Process
+	var conflictVersions []string
 	procs, _ := process.Processes()
 	for _, p := range procs {
 		name, err := p.Name()
@@ -138,18 +143,36 @@ func launchProject(proj ProjectInfo, notify func(step int)) launchResultMsg {
 			runningVer := versionNumRe.FindString(runningDir)
 
 			if runningVer != "" && runningVer != intendedVersion {
-				WriteLog(fmt.Sprintf("CONFLICT: Found running IDE v%s (PID: %d). Intended is v%s. Killing...", runningVer, p.Pid, intendedVersion))
-				if err := p.Kill(); err != nil {
-					WriteLog(fmt.Sprintf("Warning: Failed to kill process %d: %v", p.Pid, err))
-				} else {
-					// Wait briefly for the process to actually exit to avoid file lock issues
-					time.Sleep(2 * time.Second)
-					WriteLog("Old process killed.")
+				conflicts = append(conflicts, p)
+				if !slices.Contains(conflictVersions, runningVer) {
+					conflictVersions = append(conflictVersions, runningVer)
 				}
 			} else if runningVer == intendedVersion {
 				WriteLog(fmt.Sprintf("Same version v%s is already running. Proceeding to attach/open.", runningVer))
 			}
 		}
+	}
+
+	if len(conflicts) > 0 {
+		slices.Sort(conflictVersions)
+		WriteLog(fmt.Sprintf("CONFLICT: Found running IDE versions %v. Intended is v%s. Asking for confirmation...", conflictVersions, intendedVersion))
+		if !ask(conflictVersions) {
+			WriteLog("Launch cancelled by user.")
+			return launchResultMsg{
+				cancelled: true,
+				message:   fmt.Sprintf("Launch cancelled: PLCnext Engineer %s is still running", strings.Join(conflictVersions, ", ")),
+			}
+		}
+
+		for _, p := range conflicts {
+			WriteLog(fmt.Sprintf("CONFLICT: Closing running IDE (PID: %d)...", p.Pid))
+			if err := p.Kill(); err != nil {
+				WriteLog(fmt.Sprintf("Warning: Failed to kill process %d: %v", p.Pid, err))
+			}
+		}
+		// Wait briefly for the processes to actually exit to avoid file lock issues
+		time.Sleep(2 * time.Second)
+		WriteLog("Old processes closed.")
 	}
 
 	notify(2)

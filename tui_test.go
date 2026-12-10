@@ -43,7 +43,18 @@ func TestViewRendersAllStates(t *testing.T) {
 		{"update-found", func() model { m := mk(StateUpdateFound); m.updateVer = "v1.2.3"; return m }()},
 		{"updating", updating},
 		{"launching", launching},
+		{"kill-confirm", func() model {
+			m := mk(StateKillConfirm)
+			m.confirmVersions = []string{"2021.0", "2023.x"}
+			return m
+		}()},
 		{"success", mk(StateSuccess)},
+		{"success-cancelled", func() model {
+			m := mk(StateSuccess)
+			m.cancelled = true
+			m.logMsg = "Launch cancelled: PLCnext Engineer 2021.0 is still running"
+			return m
+		}()},
 		{"error", errored},
 	}
 
