@@ -2,13 +2,11 @@ package main
 
 import (
 	"archive/zip"
-	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -150,27 +148,72 @@ func extractVersionFromFolder(folderPath string) string {
 // SCANNING
 // ======================================================================================
 
+// readGitHEAD returns the branch name from a HEAD file, mirroring what
+// `git rev-parse --abbrev-ref HEAD` would print: "main" for a normal
+// checkout, "HEAD" when detached. ok is false when HEAD cannot be read.
+func readGitHEAD(headPath string) (string, bool) {
+	data, err := os.ReadFile(headPath)
+	if err != nil {
+		return "", false
+	}
+	line := strings.TrimSpace(string(data))
+	if ref, ok := strings.CutPrefix(line, "ref: "); ok {
+		return strings.TrimPrefix(ref, "refs/heads/"), true
+	}
+	// Detached HEAD holds a raw commit hash.
+	if line != "" {
+		return "HEAD", true
+	}
+	return "", false
+}
+
+// readWorktreeHEAD resolves a .git file ("gitdir: <path>") and reads HEAD
+// from the referenced git directory. The path may be absolute or relative
+// to the directory containing the .git file.
+func readWorktreeHEAD(gitFile string) (string, bool) {
+	data, err := os.ReadFile(gitFile)
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		gitDir, ok := strings.CutPrefix(strings.TrimSpace(line), "gitdir:")
+		if !ok {
+			continue
+		}
+		gitDir = strings.TrimSpace(gitDir)
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(filepath.Dir(gitFile), gitDir)
+		}
+		return readGitHEAD(filepath.Join(gitDir, "HEAD"))
+	}
+	return "", false
+}
+
+// getGitBranch reports the checked-out branch of the repository containing
+// startPath, walking up at most three levels. It reads .git/HEAD directly,
+// so no git executable is launched and nothing from the scanned folder runs.
+// Returns "" when there is no readable repository.
 func getGitBranch(startPath string) string {
 	dir := startPath
 	if info, err := os.Stat(dir); err == nil && !info.IsDir() {
 		dir = filepath.Dir(dir)
 	}
 
-	runGit := func(d string) string {
-		cmd := exec.Command("git", "rev-parse", "--abbrev-ref", "HEAD")
-		cmd.Dir = d
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		if err := cmd.Run(); err == nil {
-			return strings.TrimSpace(out.String())
-		}
-		return ""
-	}
-
 	for i := 0; i < 3; i++ {
-		gitDir := filepath.Join(dir, ".git")
-		if _, err := os.Stat(gitDir); err == nil {
-			return runGit(dir)
+		gitPath := filepath.Join(dir, ".git")
+		if info, err := os.Stat(gitPath); err == nil {
+			if info.IsDir() {
+				// Normal checkout: .git is a directory holding HEAD.
+				if branch, ok := readGitHEAD(filepath.Join(gitPath, "HEAD")); ok {
+					return branch
+				}
+				return ""
+			}
+			// Worktree checkout: .git is a file pointing at the real git dir.
+			if branch, ok := readWorktreeHEAD(gitPath); ok {
+				return branch
+			}
+			return ""
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

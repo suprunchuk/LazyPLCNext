@@ -351,3 +351,75 @@ func TestScanProjects(t *testing.T) {
 		}
 	}
 }
+
+func TestGetGitBranch(t *testing.T) {
+	writeFile := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("no repository", func(t *testing.T) {
+		if got := getGitBranch(t.TempDir()); got != "" {
+			t.Errorf("getGitBranch() = %q, want empty", got)
+		}
+	})
+
+	t.Run("normal checkout walks up from subfolder", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/main\n")
+		writeFile(filepath.Join(root, "content", "project.txt"), "stub")
+		if got := getGitBranch(filepath.Join(root, "content")); got != "main" {
+			t.Errorf("getGitBranch() = %q, want main", got)
+		}
+	})
+
+	t.Run("nested branch name", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/feature/plc-v2\n")
+		if got := getGitBranch(root); got != "feature/plc-v2" {
+			t.Errorf("getGitBranch() = %q, want feature/plc-v2", got)
+		}
+	})
+
+	t.Run("detached HEAD reports HEAD", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(filepath.Join(root, ".git", "HEAD"), "0123456789abcdef0123456789abcdef01234567\n")
+		if got := getGitBranch(root); got != "HEAD" {
+			t.Errorf("getGitBranch() = %q, want HEAD", got)
+		}
+	})
+
+	t.Run("worktree with absolute gitdir", func(t *testing.T) {
+		root := t.TempDir()
+		mainGit := filepath.Join(root, "main", ".git")
+		writeFile(filepath.Join(mainGit, "HEAD"), "ref: refs/heads/work\n")
+		gitFile := filepath.Join(root, "link", ".git")
+		writeFile(gitFile, "gitdir: "+mainGit+"\n")
+		if got := getGitBranch(gitFile); got != "work" {
+			t.Errorf("getGitBranch() = %q, want work", got)
+		}
+	})
+
+	t.Run("worktree with relative gitdir", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(filepath.Join(root, "storage", "HEAD"), "ref: refs/heads/wt\n")
+		gitFile := filepath.Join(root, "link", ".git")
+		writeFile(gitFile, "gitdir: ../storage\n")
+		if got := getGitBranch(gitFile); got != "wt" {
+			t.Errorf("getGitBranch() = %q, want wt", got)
+		}
+	})
+
+	t.Run("dot-git without HEAD", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(filepath.Join(root, ".git", "config"), "stub\n")
+		if got := getGitBranch(root); got != "" {
+			t.Errorf("getGitBranch() = %q, want empty", got)
+		}
+	})
+}
